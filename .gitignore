@@ -1,0 +1,27 @@
+# Secrets & local configuration (NEVER commit real keys, tokens, or Wi-Fi credentials)
+config/secrets.h
+config/hardware_config.h
+firmware/**/secrets.h
+arduino/**/secrets.h
+arduino/**/hardware_config.h
+*.local.h
+*.key
+*.pem
+*.env
+
+# Build outputs
+.pio/
+build/
+tests/build/
+*.exe
+*.o
+*.obj
+*.bin
+*.elf
+*.map
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
