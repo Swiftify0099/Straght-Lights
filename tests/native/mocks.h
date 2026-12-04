@@ -28,6 +28,9 @@ public:
     mscb::gateway::WifiCredentials pendingWifi{};
     bool hasPending = false;
     std::string setupPin = "123456";
+    mscb::gateway::TelegramNotificationState tgState{};
+    bool hasTgState = false;
+    uint32_t tgStateSaves = 0;
 
     bool begin() override { return true; }
 
@@ -89,6 +92,21 @@ public:
             return false;
         }
         memcpy(outPin, setupPin.c_str(), setupPin.size() + 1);
+        return true;
+    }
+
+    bool loadTelegramState(mscb::gateway::TelegramNotificationState& outState) override {
+        if (!hasTgState) {
+            return false;
+        }
+        outState = tgState;
+        return true;
+    }
+
+    bool saveTelegramState(const mscb::gateway::TelegramNotificationState& state) override {
+        tgState = state;
+        hasTgState = true;
+        ++tgStateSaves;
         return true;
     }
 };
@@ -223,8 +241,12 @@ public:
     std::vector<AnsweredCallback> answeredCallbacks;
     std::vector<std::pair<int64_t, int32_t>> deletedMessages;
     int32_t nextMessageId = 100;
+    bool forceZeroMessageId = false;
+    int getMeCalls = 0;
+    int sendMessageCalls = 0;
 
     mscb::gateway::TelegramApiResult getMe(mscb::gateway::TelegramBotIdentity& outIdentity) override {
+        ++getMeCalls;
         if (nextGetMeRes.ok) {
             outIdentity = nextIdentity;
         }
@@ -252,13 +274,14 @@ public:
     mscb::gateway::TelegramApiResult sendMessage(int64_t chatId,
                                                  const char* text,
                                                  const mscb::gateway::InlineKeyboard* keyboard) override {
+        ++sendMessageCalls;
         if (!nextSendRes.ok) {
             return nextSendRes;
         }
         SentTgMessage m;
         m.isEdit = false;
         m.chatId = chatId;
-        m.messageId = nextMessageId++;
+        m.messageId = forceZeroMessageId ? 0 : nextMessageId++;
         m.text = text ? text : "";
         if (keyboard) {
             m.hasKeyboard = true;

@@ -7,6 +7,7 @@ $sources = @(
     'shared/security/replay_protection.cpp',
     'shared/security/secure_channel.cpp',
     'firmware/gateway/src/storage/gateway_storage.cpp',
+    'firmware/gateway/src/diagnostics/gateway_diagnostics.cpp',
     'firmware/gateway/src/wifi/wifi_manager.cpp',
     'firmware/gateway/src/lora/gateway_lora_manager.cpp',
     'firmware/gateway/src/telegram/telegram_ui.cpp',

@@ -1,5 +1,6 @@
 ﻿#include "wifi_manager.h"
 #include "build_config.h"
+#include "gateway_diagnostics.h"
 #include "crypto_backend.h"
 #include <stdio.h>
 #include <string.h>
@@ -247,6 +248,7 @@ void WifiManager::update(uint32_t nowMs) {
             if (halStatus == WifiHalStatus::kConnected) {
                 state_ = WifiState::kConnected;
                 setLastError("NONE");
+                logGatewayEvent("GW_NET", "WIFI_CONNECTED", activeCreds_.ssid);
                 break;
             }
             if (halStatus == WifiHalStatus::kAuthFailed) {
@@ -278,6 +280,7 @@ void WifiManager::update(uint32_t nowMs) {
                 lastDisconnectMs_ = nowMs;
                 ++reconnectCount_;
                 setLastError("WIFI_DISCONNECTED");
+                logGatewayEvent("GW_NET", "WIFI_DISCONNECTED", "link_lost");
             }
             break;
         }

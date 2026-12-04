@@ -1,11 +1,30 @@
 ﻿#include "telegram_bot.h"
 #include "build_config.h"
+#include "gateway_diagnostics.h"
 #include "crypto_backend.h"
 #include <stdio.h>
 #include <string.h>
 
 namespace mscb {
 namespace gateway {
+
+namespace {
+void safeCopyStr(char* dst, size_t dstLen, const char* src) {
+    if (!dst || dstLen == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dstLen) {
+        len = dstLen - 1U;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+} // namespace
 
 const TelegramBot::ButtonRoute TelegramBot::kButtonRoutes[] = {
     { tg_cb::kMenuMain,       &TelegramBot::onMenuMain },
@@ -46,22 +65,438 @@ TelegramBot::TelegramBot(ITelegramTransport& transport,
                          WifiManager& wifi,
                          GatewayLoraManager& lora,
                          const int64_t* adminIds,
-                         size_t adminCount)
+                         size_t adminCount,
+                         IGatewayStorage* storage)
     : transport_(transport),
       wifi_(wifi),
       lora_(lora),
       adminIds_(adminIds),
-      adminCount_(adminCount) {
+      adminCount_(adminCount),
+      storage_(storage),
+      stabilityPeriodMs_(MSCB_GW_ONLINE_STABILITY_MS) {
     snprintf(lastApiError_, sizeof(lastApiError_), "NOT_VERIFIED");
+    snprintf(lastOutageReason_, sizeof(lastOutageReason_), "NONE");
 }
 
 TelegramBot::~TelegramBot() {
     wizard_.clear();
 }
 
+bool TelegramBot::begin() {
+    stateLoaded_ = false;
+    ensureStateLoaded();
+    return true;
+}
+
 void TelegramBot::setHardwareReadyFlags(bool loraReady, bool cryptoReady) {
     loraReady_ = loraReady;
     cryptoReady_ = cryptoReady;
+}
+
+void TelegramBot::setStabilityPeriodMs(uint32_t stabilityMs) {
+    stabilityPeriodMs_ = stabilityMs;
+}
+
+int64_t TelegramBot::registeredAdminChatId(size_t index) const {
+    if (index >= registeredAdminCount_) {
+        return 0;
+    }
+    return registeredAdmins_[index].chatId;
+}
+
+bool TelegramBot::isRateLimited(uint32_t nowMs) const {
+    return retryAfterUntilMs_ != 0U && static_cast<int32_t>(nowMs - retryAfterUntilMs_) < 0;
+}
+
+const char* TelegramBot::availabilityStateToStr(GatewayAvailabilityState state) {
+    switch (state) {
+        case GatewayAvailabilityState::kWifiDisconnected:  return "WIFI_DISCONNECTED";
+        case GatewayAvailabilityState::kWifiConnecting:    return "WIFI_CONNECTING";
+        case GatewayAvailabilityState::kWifiConnected:     return "WIFI_CONNECTED";
+        case GatewayAvailabilityState::kNtpWaiting:        return "NTP_WAITING";
+        case GatewayAvailabilityState::kTelegramVerifying: return "TELEGRAM_VERIFYING";
+        case GatewayAvailabilityState::kTelegramOnline:    return "TELEGRAM_ONLINE";
+        case GatewayAvailabilityState::kTelegramDegraded:  return "TELEGRAM_DEGRADED";
+        case GatewayAvailabilityState::kTelegramOffline:   return "TELEGRAM_OFFLINE";
+        default:                                           return "UNKNOWN";
+    }
+}
+
+const char* TelegramBot::notifyStateToStr(OnlineNotifyState state) {
+    switch (state) {
+        case OnlineNotifyState::kIdle:                 return "IDLE";
+        case OnlineNotifyState::kNotificationPending:  return "NOTIFICATION_PENDING";
+        case OnlineNotifyState::kNotificationDelivered:return "NOTIFICATION_DELIVERED";
+        case OnlineNotifyState::kWaitingForAdminStart: return "WAITING_FOR_ADMIN_START";
+        case OnlineNotifyState::kDeliveryFailed:       return "DELIVERY_FAILED";
+        case OnlineNotifyState::kDeliveryUnknown:      return "DELIVERY_UNKNOWN";
+        default:                                       return "UNKNOWN";
+    }
+}
+
+bool TelegramBot::hasValidIpAddress(const char* ip) {
+    if (!ip || ip[0] == '\0') {
+        return false;
+    }
+    return strcmp(ip, "0.0.0.0") != 0 && strcmp(ip, "255.255.255.255") != 0;
+}
+
+bool TelegramBot::isPermanentSendFailure(const TelegramApiResult& res) {
+    if (res.httpCode == 400 || res.httpCode == 401 ||
+        res.httpCode == 403 || res.httpCode == 404) {
+        return true;
+    }
+    if (strcmp(res.description, "INVALID_KEYBOARD_SPEC") == 0 ||
+        strcmp(res.description, "BOT_TOKEN_NOT_CONFIGURED") == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool TelegramBot::isAmbiguousSendResult(const TelegramApiResult& res) {
+    if (res.ok && res.messageId <= 0) {
+        return true;
+    }
+    if (!res.ok && res.httpCode == 200 &&
+        strcmp(res.description, "JSON_PARSE_ERR") == 0) {
+        return true;
+    }
+    if (!res.ok &&
+        (res.httpCode == -11 || strstr(res.description, "TIMEOUT") != nullptr)) {
+        return true;
+    }
+    return false;
+}
+
+void TelegramBot::ensureStateLoaded() {
+    if (stateLoaded_) {
+        return;
+    }
+    stateLoaded_ = true;
+    if (!storage_) {
+        return;
+    }
+    TelegramNotificationState st{};
+    if (!storage_->loadTelegramState(st)) {
+        return;
+    }
+    onlineSessionSeq_ = st.onlineSessionSeq;
+    lastNotifiedSessionSeq_ = st.lastNotifiedSessionSeq;
+    hasOutageToReport_ = st.hasPendingOutage;
+    offlineSinceUtcSec_ = st.offlineSinceUtcSec;
+    safeCopyStr(lastOutageReason_, sizeof(lastOutageReason_),
+                st.outageReason[0] != '\0' ? st.outageReason : "NONE");
+
+    registeredAdminCount_ = 0;
+    const size_t limit = (st.adminCount <= kMaxRegisteredAdminChats)
+        ? st.adminCount
+        : kMaxRegisteredAdminChats;
+    for (size_t i = 0; i < limit; ++i) {
+        if (st.admins[i].userId > 0 && st.admins[i].chatId > 0 &&
+            isAuthorizedUser(st.admins[i].userId)) {
+            AdminChatEntry& entry = registeredAdmins_[registeredAdminCount_++];
+            entry.userId = st.admins[i].userId;
+            entry.chatId = st.admins[i].chatId;
+            entry.lastMenuMessageId = st.admins[i].lastMenuMessageId;
+        }
+    }
+}
+
+void TelegramBot::saveStateToStorage() {
+    if (!storage_) {
+        return;
+    }
+    TelegramNotificationState st{};
+    st.onlineSessionSeq = onlineSessionSeq_;
+    st.lastNotifiedSessionSeq = lastNotifiedSessionSeq_;
+    switch (notifyState_) {
+        case OnlineNotifyState::kNotificationPending:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kPending;
+            break;
+        case OnlineNotifyState::kNotificationDelivered:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kDelivered;
+            break;
+        case OnlineNotifyState::kWaitingForAdminStart:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kWaitingForAdminStart;
+            break;
+        case OnlineNotifyState::kDeliveryFailed:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kFailed;
+            break;
+        case OnlineNotifyState::kDeliveryUnknown:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kUnknown;
+            break;
+        default:
+            st.lastDeliveryStatus = OnlineNotifyDeliveryStatus::kNone;
+            break;
+    }
+    st.hasPendingOutage = hasOutageToReport_;
+    st.offlineSinceUtcSec = offlineSinceUtcSec_;
+    safeCopyStr(st.outageReason, sizeof(st.outageReason), lastOutageReason_);
+    st.adminCount = static_cast<uint8_t>(registeredAdminCount_);
+    for (size_t i = 0; i < registeredAdminCount_; ++i) {
+        st.admins[i].userId = registeredAdmins_[i].userId;
+        st.admins[i].chatId = registeredAdmins_[i].chatId;
+        st.admins[i].lastMenuMessageId = registeredAdmins_[i].lastMenuMessageId;
+    }
+    storage_->saveTelegramState(st);
+}
+
+bool TelegramBot::isPendingWifiSuppressed() const {
+    const WifiStatusSnapshot snap = wifi_.snapshot();
+    return (wifi_.isVerifyingPending() || waitingPendingNotify_ || suppressPendingWifiTransition_) &&
+           snap.state != WifiState::kDisconnectedBackoff;
+}
+
+void TelegramBot::setAvailabilityState(GatewayAvailabilityState nextState, const char* detail) {
+    if (availabilityState_ == nextState) {
+        return;
+    }
+    availabilityState_ = nextState;
+    switch (nextState) {
+        case GatewayAvailabilityState::kTelegramVerifying:
+            logGatewayEvent("GW_TG", "TELEGRAM_VERIFYING", detail);
+            break;
+        case GatewayAvailabilityState::kTelegramOnline:
+            logGatewayEvent("GW_TG", "TELEGRAM_ONLINE", detail);
+            break;
+        case GatewayAvailabilityState::kTelegramDegraded:
+            logGatewayEvent("GW_TG", "TELEGRAM_DEGRADED", detail);
+            break;
+        case GatewayAvailabilityState::kTelegramOffline:
+            logGatewayEvent("GW_TG", "TELEGRAM_OFFLINE", detail);
+            break;
+        default:
+            break;
+    }
+}
+
+void TelegramBot::openOnlineSession(uint32_t nowMs, uint32_t utcEpochSec) {
+    if (hasOutageToReport_) {
+        if (bootSessionOpened_ || offlineSinceMs_ > 0U) {
+            lastOutageDurationSec_ = static_cast<uint32_t>(nowMs - offlineSinceMs_) / 1000UL;
+        } else if (offlineSinceUtcSec_ > 0U && utcEpochSec > offlineSinceUtcSec_) {
+            lastOutageDurationSec_ = utcEpochSec - offlineSinceUtcSec_;
+        } else {
+            lastOutageDurationSec_ = 0U;
+        }
+    } else {
+        lastOutageDurationSec_ = 0U;
+    }
+
+    currentSessionIsReconnect_ = hasOutageToReport_;
+    sessionOnline_ = true;
+    bootSessionOpened_ = true;
+    ++onlineSessionSeq_;
+    ++stats_.onlineSessionsStarted;
+    waitingStartLoggedForSession_ = false;
+
+    for (size_t i = 0; i < registeredAdminCount_; ++i) {
+        registeredAdmins_[i].deliveryPhase = ChatDeliveryPhase::kPending;
+        registeredAdmins_[i].sendAttempts = 0;
+        registeredAdmins_[i].nextAttemptMs = nowMs;
+    }
+
+    notifyState_ = (registeredAdminCount_ > 0U)
+        ? OnlineNotifyState::kNotificationPending
+        : OnlineNotifyState::kWaitingForAdminStart;
+
+    logGatewayEvent("GW_NOTIFY", "ONLINE_EVENT_CREATED",
+                    currentSessionIsReconnect_ ? "RECONNECT" : "INITIAL");
+}
+
+void TelegramBot::closeOnlineSessionIfActive(uint32_t nowMs, uint32_t utcEpochSec, const char* reason) {
+    hasCandidateStableStart_ = false;
+    if (!sessionOnline_) {
+        return;
+    }
+    sessionOnline_ = false;
+    ++stats_.offlineTransitions;
+    offlineSinceMs_ = nowMs;
+    offlineSinceUtcSec_ = utcEpochSec;
+    hasOutageToReport_ = true;
+    safeCopyStr(lastOutageReason_, sizeof(lastOutageReason_),
+                (reason && reason[0] != '\0') ? reason : "OFFLINE");
+    saveStateToStorage();
+}
+
+bool TelegramBot::registerAuthorizedAdminChat(int64_t userId, int64_t chatId) {
+    if (!isAuthorizedUser(userId) || chatId <= 0) {
+        return false;
+    }
+    for (size_t i = 0; i < registeredAdminCount_; ++i) {
+        if (registeredAdmins_[i].userId == userId) {
+            if (registeredAdmins_[i].chatId == chatId) {
+                return false; // Already persisted with same chatId
+            }
+            registeredAdmins_[i].chatId = chatId;
+            return true;
+        }
+    }
+    if (registeredAdminCount_ >= kMaxRegisteredAdminChats) {
+        return false;
+    }
+    AdminChatEntry& entry = registeredAdmins_[registeredAdminCount_++];
+    entry.userId = userId;
+    entry.chatId = chatId;
+    entry.lastMenuMessageId = 0;
+    entry.deliveryPhase = ChatDeliveryPhase::kPending;
+    entry.sendAttempts = 0;
+    entry.nextAttemptMs = 0;
+    return true;
+}
+
+void TelegramBot::markChatNotifiedByStart(int64_t chatId, int32_t messageId) {
+    bool sessionJustSatisfied = false;
+    for (size_t i = 0; i < registeredAdminCount_; ++i) {
+        if (registeredAdmins_[i].chatId == chatId) {
+            registeredAdmins_[i].lastMenuMessageId = messageId;
+            if (sessionOnline_ && registeredAdmins_[i].deliveryPhase != ChatDeliveryPhase::kDelivered) {
+                registeredAdmins_[i].deliveryPhase = ChatDeliveryPhase::kDelivered;
+                sessionJustSatisfied = true;
+            }
+        }
+    }
+    if (sessionOnline_ && sessionJustSatisfied) {
+        bool anyPending = false;
+        for (size_t i = 0; i < registeredAdminCount_; ++i) {
+            if (registeredAdmins_[i].deliveryPhase == ChatDeliveryPhase::kPending) {
+                anyPending = true;
+                break;
+            }
+        }
+        if (!anyPending) {
+            notifyState_ = OnlineNotifyState::kNotificationDelivered;
+            lastNotifiedSessionSeq_ = onlineSessionSeq_;
+            hasOutageToReport_ = false;
+            logGatewayEvent("GW_NOTIFY", "DUPLICATE_SUPPRESSED", "satisfied_by_start");
+        }
+    }
+    saveStateToStorage();
+}
+
+void TelegramBot::processOnlineNotifications(uint32_t nowMs, uint32_t utcEpochSec) {
+    if (!sessionOnline_ || lastNotifiedSessionSeq_ == onlineSessionSeq_) {
+        return;
+    }
+
+    if (registeredAdminCount_ == 0U) {
+        notifyState_ = OnlineNotifyState::kWaitingForAdminStart;
+        if (!waitingStartLoggedForSession_) {
+            waitingStartLoggedForSession_ = true;
+            logGatewayEvent("GW_NOTIFY", "WAITING_FOR_ADMIN_START",
+                            "Authorized admin must open bot in private chat and send /start once.");
+        }
+        return;
+    }
+
+    bool anyPending = false;
+    bool anyDelivered = false;
+    bool anyUnknown = false;
+
+    for (size_t i = 0; i < registeredAdminCount_; ++i) {
+        AdminChatEntry& entry = registeredAdmins_[i];
+        if (!isAuthorizedUser(entry.userId) || entry.chatId <= 0) {
+            entry.deliveryPhase = ChatDeliveryPhase::kFailed;
+            continue;
+        }
+        if (entry.deliveryPhase == ChatDeliveryPhase::kDelivered) {
+            anyDelivered = true;
+            continue;
+        }
+        if (entry.deliveryPhase == ChatDeliveryPhase::kUnknown) {
+            anyUnknown = true;
+            continue;
+        }
+        if (entry.deliveryPhase == ChatDeliveryPhase::kFailed) {
+            continue;
+        }
+
+        if (static_cast<int32_t>(nowMs - entry.nextAttemptMs) < 0) {
+            anyPending = true;
+            continue;
+        }
+
+        // Rate-limit / backoff check before attempting send
+        if (isRateLimited(nowMs) ||
+            (backoffUntilMs_ != 0U && static_cast<int32_t>(nowMs - backoffUntilMs_) < 0)) {
+            anyPending = true;
+            continue;
+        }
+
+        char msgBuf[1024] = {0};
+        TelegramUi::renderOnlineNotificationMenu(
+            buildUiContext(nowMs, utcEpochSec),
+            currentSessionIsReconnect_,
+            lastOutageDurationSec_,
+            lastOutageReason_,
+            msgBuf,
+            sizeof(msgBuf));
+        InlineKeyboard kb = TelegramUi::mainMenuKeyboard();
+
+        logGatewayEvent("GW_NOTIFY", "MENU_SEND_ATTEMPT",
+                        currentSessionIsReconnect_ ? "RECONNECT" : "ONLINE");
+        ++entry.sendAttempts;
+
+        TelegramApiResult sendRes = transport_.sendMessage(entry.chatId, msgBuf, &kb);
+        recordApiOutcome(sendRes, nowMs, true);
+
+        if (sendRes.ok && sendRes.messageId > 0) {
+            entry.deliveryPhase = ChatDeliveryPhase::kDelivered;
+            entry.lastMenuMessageId = sendRes.messageId;
+            anyDelivered = true;
+            ++stats_.notificationsDelivered;
+            logGatewayEvent("GW_NOTIFY", "DELIVERY_CONFIRMED",
+                            currentSessionIsReconnect_ ? "RECONNECT" : "ONLINE");
+            if (currentSessionIsReconnect_) {
+                logGatewayEvent("GW_NOTIFY", "RECONNECT_EVENT_DELIVERED", "main_menu_attached");
+            }
+        } else if (isAmbiguousSendResult(sendRes)) {
+            entry.deliveryPhase = ChatDeliveryPhase::kUnknown;
+            anyUnknown = true;
+            ++stats_.notificationsUnknown;
+            ++stats_.duplicatesSuppressed;
+            logGatewayEvent("GW_NOTIFY", "DELIVERY_FAILED", "ambiguous_outcome_delivery_unknown");
+            logGatewayEvent("GW_NOTIFY", "DUPLICATE_SUPPRESSED", "ambiguous_send_no_retry");
+        } else if (isPermanentSendFailure(sendRes) || entry.sendAttempts >= MSCB_TG_MAX_RETRIES) {
+            entry.deliveryPhase = ChatDeliveryPhase::kFailed;
+            ++stats_.notificationsFailed;
+            logGatewayEvent("GW_NOTIFY", "DELIVERY_FAILED", lastApiError_);
+        } else {
+            anyPending = true;
+            const uint32_t nextWait = (backoffUntilMs_ != 0U && static_cast<int32_t>(backoffUntilMs_ - nowMs) > 0)
+                ? static_cast<uint32_t>(backoffUntilMs_ - nowMs)
+                : 1500UL;
+            entry.nextAttemptMs = nowMs + nextWait;
+            logGatewayEvent("GW_NOTIFY", "DELIVERY_FAILED", "transient_will_retry");
+        }
+
+        // If the send error caused Telegram offline, stop remaining sends this tick
+        if (!botVerified_) {
+            for (size_t j = i + 1; j < registeredAdminCount_; ++j) {
+                if (registeredAdmins_[j].deliveryPhase == ChatDeliveryPhase::kPending) {
+                    anyPending = true;
+                }
+            }
+            break;
+        }
+    }
+
+    if (anyPending) {
+        notifyState_ = OnlineNotifyState::kNotificationPending;
+    } else if (anyDelivered) {
+        notifyState_ = OnlineNotifyState::kNotificationDelivered;
+        lastNotifiedSessionSeq_ = onlineSessionSeq_;
+        hasOutageToReport_ = false;
+        saveStateToStorage();
+    } else if (anyUnknown) {
+        notifyState_ = OnlineNotifyState::kDeliveryUnknown;
+        lastNotifiedSessionSeq_ = onlineSessionSeq_;
+        saveStateToStorage();
+    } else {
+        notifyState_ = OnlineNotifyState::kDeliveryFailed;
+        lastNotifiedSessionSeq_ = onlineSessionSeq_;
+        saveStateToStorage();
+    }
 }
 
 size_t TelegramBot::registeredButtonCount() {
@@ -87,14 +522,19 @@ bool TelegramBot::isAuthorizedUser(int64_t userId) const {
     return false;
 }
 
-void TelegramBot::recordApiOutcome(const TelegramApiResult& res, uint32_t nowMs) {
+void TelegramBot::recordApiOutcome(const TelegramApiResult& res, uint32_t nowMs, bool isChatTargetedCall) {
     if (res.ok) {
         consecutiveErrors_ = 0;
+        lastApiSuccessMs_ = nowMs;
         snprintf(lastApiError_, sizeof(lastApiError_), "NONE");
+        if (availabilityState_ == GatewayAvailabilityState::kTelegramDegraded && botVerified_) {
+            setAvailabilityState(GatewayAvailabilityState::kTelegramOnline, "api_recovered");
+        }
         return;
     }
 
     ++stats_.apiErrors;
+    lastApiFailureMs_ = nowMs;
     if (res.httpCode == 429 || res.retryAfterSec > 0) {
         ++stats_.rateLimitHits;
         uint32_t waitSec = res.retryAfterSec > 0 ? res.retryAfterSec : 5U;
@@ -107,42 +547,65 @@ void TelegramBot::recordApiOutcome(const TelegramApiResult& res, uint32_t nowMs)
         return;
     }
 
+    if (res.description[0] != '\0') {
+        safeCopyStr(lastApiError_, sizeof(lastApiError_), res.description);
+    } else {
+        snprintf(lastApiError_, sizeof(lastApiError_), "HTTP_%d", res.httpCode);
+    }
+
+    // Per-chat permanent errors (e.g., 403 bot blocked or 400 bad chat/edit) do not mean Telegram API is down
+    if (isChatTargetedCall && (res.httpCode == 400 || res.httpCode == 403)) {
+        return;
+    }
+
     if (consecutiveErrors_ < MSCB_TG_MAX_RETRIES) {
         ++consecutiveErrors_;
     }
     const uint32_t backoffMs = 1500UL * (1UL << (consecutiveErrors_ - 1U));
     backoffUntilMs_ = nowMs + backoffMs;
-    if (res.description[0] != '\0') {
-        size_t dlen = strlen(res.description);
-        if (dlen >= sizeof(lastApiError_)) {
-            dlen = sizeof(lastApiError_) - 1U;
-        }
-        memcpy(lastApiError_, res.description, dlen);
-        lastApiError_[dlen] = '\0';
-    } else {
-        snprintf(lastApiError_, sizeof(lastApiError_), "HTTP_%d", res.httpCode);
-    }
-    if (res.httpCode == 401 || res.httpCode == 404) {
+
+    if (res.httpCode == 401 || res.httpCode == 404 ||
+        consecutiveErrors_ >= MSCB_TG_MAX_RETRIES) {
         botVerified_ = false;
+        hasCandidateStableStart_ = false;
+        setAvailabilityState(GatewayAvailabilityState::kTelegramOffline, lastApiError_);
+        if (!isPendingWifiSuppressed()) {
+            closeOnlineSessionIfActive(nowMs, lastKnownUtcSec_, lastApiError_);
+        }
+    } else if (availabilityState_ == GatewayAvailabilityState::kTelegramOnline ||
+               availabilityState_ == GatewayAvailabilityState::kTelegramVerifying) {
+        setAvailabilityState(GatewayAvailabilityState::kTelegramDegraded, lastApiError_);
     }
 }
 
 bool TelegramBot::verifyBotNow(uint32_t nowMs) {
+    ensureStateLoaded();
     TelegramBotIdentity id{};
     TelegramApiResult res = transport_.getMe(id);
     if (res.ok && id.ok && id.isBot && id.username[0] != '\0') {
         identity_ = id;
         botVerified_ = true;
-        recordApiOutcome(res, nowMs);
+        if (!hasCandidateStableStart_) {
+            candidateOnlineSinceMs_ = nowMs;
+            hasCandidateStableStart_ = true;
+        }
+        recordApiOutcome(res, nowMs, false);
         return true;
     }
     botVerified_ = false;
     identity_ = TelegramBotIdentity{};
+    hasCandidateStableStart_ = false;
     if (res.ok && (!id.ok || !id.isBot)) {
         res.ok = false;
         snprintf(res.description, sizeof(res.description), "INVALID_GETME_IDENTITY");
     }
-    recordApiOutcome(res, nowMs);
+    recordApiOutcome(res, nowMs, false);
+    if (res.httpCode != 429 && res.retryAfterSec == 0) {
+        setAvailabilityState(GatewayAvailabilityState::kTelegramOffline, lastApiError_);
+        if (!isPendingWifiSuppressed()) {
+            closeOnlineSessionIfActive(nowMs, lastKnownUtcSec_, lastApiError_);
+        }
+    }
     return false;
 }
 
@@ -168,24 +631,54 @@ TelegramApiResult TelegramBot::callSendOrEdit(int64_t chatId, int32_t messageId,
     } else {
         res = transport_.sendMessage(chatId, text, kb);
     }
-    recordApiOutcome(res, nowMs);
+    recordApiOutcome(res, nowMs, true);
     return res;
 }
 
 void TelegramBot::update(uint32_t nowMs, uint32_t utcEpochSec, bool systemTimeValid) {
-    if (!wifi_.isConnected()) {
+    ensureStateLoaded();
+    lastKnownUtcSec_ = utcEpochSec;
+
+    const WifiStatusSnapshot wifiSnap = wifi_.snapshot();
+    const bool wifiConnected = wifi_.isConnected();
+    const bool validIp = hasValidIpAddress(wifiSnap.ipAddress);
+
+    if (!wifiConnected || !validIp) {
         botVerified_ = false;
-        snprintf(lastApiError_, sizeof(lastApiError_), "WIFI_DISCONNECTED");
+        hasCandidateStableStart_ = false;
+        const char* reason = wifiConnected ? "NO_VALID_IP"
+            : (wifiSnap.lastError[0] != '\0' && strcmp(wifiSnap.lastError, "NONE") != 0
+               ? wifiSnap.lastError
+               : "WIFI_DISCONNECTED");
+        safeCopyStr(lastApiError_, sizeof(lastApiError_), wifiConnected ? "NO_VALID_IP" : "WIFI_DISCONNECTED");
+
+        if (!isPendingWifiSuppressed()) {
+            closeOnlineSessionIfActive(nowMs, utcEpochSec, reason);
+        }
+        if (wifiSnap.state == WifiState::kConnecting ||
+            wifiSnap.state == WifiState::kVerifyingPending ||
+            wifiConnected) {
+            setAvailabilityState(GatewayAvailabilityState::kWifiConnecting, reason);
+        } else {
+            setAvailabilityState(GatewayAvailabilityState::kWifiDisconnected, reason);
+        }
         return;
     }
+
     if (!systemTimeValid) {
         botVerified_ = false;
+        hasCandidateStableStart_ = false;
         snprintf(lastApiError_, sizeof(lastApiError_), "NTP_TIME_UNSYNCED");
+        if (!isPendingWifiSuppressed()) {
+            closeOnlineSessionIfActive(nowMs, utcEpochSec, "NTP_TIME_UNSYNCED");
+        }
+        setAvailabilityState(GatewayAvailabilityState::kNtpWaiting, "NTP_TIME_UNSYNCED");
         return;
     }
 
     // Handle pending Wi-Fi verification check against real Telegram getMe!
     if (wifi_.isVerifyingPending()) {
+        setAvailabilityState(GatewayAvailabilityState::kTelegramVerifying, "pending_wifi_verify");
         const bool tgOk = verifyBotNow(nowMs);
         wifi_.notifyPendingVerificationResult(
             tgOk, tgOk ? "OK" : lastApiError_, nowMs);
@@ -207,20 +700,53 @@ void TelegramBot::update(uint32_t nowMs, uint32_t utcEpochSec, bool systemTimeVa
             }
             waitingPendingNotify_ = false;
             pendingNotifyChatId_ = 0;
+            suppressPendingWifiTransition_ = false;
         }
     }
 
-    if (static_cast<int32_t>(nowMs - retryAfterUntilMs_) < 0 ||
-        static_cast<int32_t>(nowMs - backoffUntilMs_) < 0) {
+    if (isRateLimited(nowMs) ||
+        (backoffUntilMs_ != 0U && static_cast<int32_t>(nowMs - backoffUntilMs_) < 0)) {
         return;
     }
 
     if (!botVerified_) {
-        if (static_cast<uint32_t>(nowMs - lastPollMs_) >= MSCB_TG_POLL_INTERVAL_MS) {
+        setAvailabilityState(GatewayAvailabilityState::kTelegramVerifying, "getMe");
+        if (!hasAttemptedInitialVerify_ ||
+            static_cast<uint32_t>(nowMs - lastPollMs_) >= MSCB_TG_POLL_INTERVAL_MS) {
+            hasAttemptedInitialVerify_ = true;
             lastPollMs_ = nowMs;
-            verifyBotNow(nowMs);
+            if (!verifyBotNow(nowMs)) {
+                return;
+            }
+        } else {
+            return;
         }
-        return;
+    }
+
+    // Check online stability window and open new session once eligible
+    if (!sessionOnline_ && consecutiveErrors_ == 0U && !wifi_.isVerifyingPending()) {
+        if (!hasCandidateStableStart_) {
+            candidateOnlineSinceMs_ = nowMs;
+            hasCandidateStableStart_ = true;
+        }
+        if (static_cast<uint32_t>(nowMs - candidateOnlineSinceMs_) < stabilityPeriodMs_) {
+            setAvailabilityState(GatewayAvailabilityState::kTelegramVerifying, "stability_wait");
+        } else {
+            setAvailabilityState(GatewayAvailabilityState::kTelegramOnline, "verified");
+            openOnlineSession(nowMs, utcEpochSec);
+        }
+    } else if (sessionOnline_ && consecutiveErrors_ == 0U && !wifi_.isVerifyingPending()) {
+        setAvailabilityState(GatewayAvailabilityState::kTelegramOnline, "online");
+    }
+
+    // Deliver pending automatic online/reconnect menu notifications
+    if (sessionOnline_ && botVerified_ && !wifi_.isVerifyingPending() &&
+        (availabilityState_ == GatewayAvailabilityState::kTelegramOnline ||
+         availabilityState_ == GatewayAvailabilityState::kTelegramDegraded)) {
+        processOnlineNotifications(nowMs, utcEpochSec);
+        if (!botVerified_) {
+            return;
+        }
     }
 
     if (static_cast<uint32_t>(nowMs - lastPollMs_) < MSCB_TG_POLL_INTERVAL_MS) {
@@ -233,7 +759,7 @@ void TelegramBot::update(uint32_t nowMs, uint32_t utcEpochSec, bool systemTimeVa
     size_t count = 0;
 
     TelegramApiResult res = transport_.getUpdates(nextUpdateOffset_, updates, kMaxBatch, count);
-    recordApiOutcome(res, nowMs);
+    recordApiOutcome(res, nowMs, false);
     if (!res.ok) {
         return;
     }
@@ -280,10 +806,19 @@ void TelegramBot::handleTextMessage(const TelegramUpdate& upd, uint32_t nowMs, u
     if (cmd[0] == '/') {
         wizard_.clear();
         if (strncmp(cmd, "/start", 6) == 0) {
+            bool regChanged = false;
+            if (upd.isPrivateChat && upd.chatId > 0 && isAuthorizedUser(upd.fromUserId)) {
+                regChanged = registerAuthorizedAdminChat(upd.fromUserId, upd.chatId);
+            }
             char buf[768];
             TelegramUi::renderMainMenu(buildUiContext(nowMs, utcEpochSec), buf, sizeof(buf));
             InlineKeyboard kb = TelegramUi::mainMenuKeyboard();
-            callSendOrEdit(upd.chatId, 0, buf, &kb, nowMs);
+            TelegramApiResult sendRes = callSendOrEdit(upd.chatId, 0, buf, &kb, nowMs);
+            if (upd.isPrivateChat && upd.chatId > 0 && sendRes.ok && sendRes.messageId > 0) {
+                markChatNotifiedByStart(upd.chatId, sendRes.messageId);
+            } else if (regChanged) {
+                saveStateToStorage();
+            }
             return;
         }
         if (strncmp(cmd, "/status", 7) == 0) {
@@ -610,6 +1145,7 @@ void TelegramBot::onWifiConfirm(const TelegramUpdate& upd, uint32_t nowMs, uint3
 
     pendingNotifyChatId_ = upd.chatId;
     waitingPendingNotify_ = true;
+    suppressPendingWifiTransition_ = sessionOnline_;
     transport_.answerCallbackQuery(upd.callbackQueryId, "Testing new Wi-Fi...", false);
     char buf[768];
     TelegramUi::renderWifiSettingsScreen(

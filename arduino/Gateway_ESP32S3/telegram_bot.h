@@ -8,6 +8,7 @@
 
 #include "telegram_protocol.h"
 #include "telegram_ui.h"
+#include "gateway_storage.h"
 #include "wifi_manager.h"
 #include "gateway_lora_manager.h"
 #include <stddef.h>
@@ -15,6 +16,26 @@
 
 namespace mscb {
 namespace gateway {
+
+enum class GatewayAvailabilityState : uint8_t {
+    kWifiDisconnected = 0,
+    kWifiConnecting,
+    kWifiConnected,
+    kNtpWaiting,
+    kTelegramVerifying,
+    kTelegramOnline,
+    kTelegramDegraded,
+    kTelegramOffline
+};
+
+enum class OnlineNotifyState : uint8_t {
+    kIdle = 0,
+    kNotificationPending,
+    kNotificationDelivered,
+    kWaitingForAdminStart,
+    kDeliveryFailed,
+    kDeliveryUnknown
+};
 
 enum class WifiWizardStep : uint8_t {
     kIdle = 0,
@@ -31,6 +52,12 @@ struct TelegramStats {
     uint32_t invalidCallbacksRejected = 0;
     uint32_t rateLimitHits = 0;
     uint32_t apiErrors = 0;
+    uint32_t onlineSessionsStarted = 0;
+    uint32_t offlineTransitions = 0;
+    uint32_t notificationsDelivered = 0;
+    uint32_t notificationsFailed = 0;
+    uint32_t notificationsUnknown = 0;
+    uint32_t duplicatesSuppressed = 0;
 };
 
 class TelegramBot {
@@ -39,10 +66,13 @@ public:
                 WifiManager& wifi,
                 GatewayLoraManager& lora,
                 const int64_t* adminIds,
-                size_t adminCount);
+                size_t adminCount,
+                IGatewayStorage* storage = nullptr);
     ~TelegramBot();
 
+    bool begin();
     void setHardwareReadyFlags(bool loraReady, bool cryptoReady);
+    void setStabilityPeriodMs(uint32_t stabilityMs);
 
     // Non-blocking tick: verifies bot, polls updates, drives Wi-Fi pending verify
     void update(uint32_t nowMs, uint32_t utcEpochSec, bool systemTimeValid);
@@ -55,16 +85,45 @@ public:
     // Direct test / diagnostics helpers
     bool verifyBotNow(uint32_t nowMs);
     bool isBotVerified() const { return botVerified_; }
+    bool isOnline() const { return availabilityState_ == GatewayAvailabilityState::kTelegramOnline; }
+    GatewayAvailabilityState availabilityState() const { return availabilityState_; }
+    OnlineNotifyState notifyState() const { return notifyState_; }
+    uint32_t onlineSessionSeq() const { return onlineSessionSeq_; }
+    uint32_t lastNotifiedSessionSeq() const { return lastNotifiedSessionSeq_; }
+    size_t registeredAdminCount() const { return registeredAdminCount_; }
+    int64_t registeredAdminChatId(size_t index) const;
+    uint32_t lastApiSuccessMs() const { return lastApiSuccessMs_; }
+    uint32_t lastApiFailureMs() const { return lastApiFailureMs_; }
+    uint8_t consecutiveErrors() const { return consecutiveErrors_; }
+    bool isRateLimited(uint32_t nowMs) const;
     bool isAuthorizedUser(int64_t userId) const;
     int64_t nextUpdateOffset() const { return nextUpdateOffset_; }
     const char* lastApiError() const { return lastApiError_; }
     const TelegramStats& stats() const { return stats_; }
+
+    static const char* availabilityStateToStr(GatewayAvailabilityState state);
+    static const char* notifyStateToStr(OnlineNotifyState state);
 
     // Button registry introspection for automated tests
     static size_t registeredButtonCount();
     static const char* registeredButtonId(size_t index);
 
 private:
+    enum class ChatDeliveryPhase : uint8_t {
+        kPending = 0,
+        kDelivered,
+        kFailed,
+        kUnknown
+    };
+
+    struct AdminChatEntry {
+        int64_t userId = 0;
+        int64_t chatId = 0;
+        int32_t lastMenuMessageId = 0;
+        ChatDeliveryPhase deliveryPhase = ChatDeliveryPhase::kPending;
+        uint8_t sendAttempts = 0;
+        uint32_t nextAttemptMs = 0;
+    };
     using ButtonHandler = void (TelegramBot::*)(const TelegramUpdate& upd, uint32_t nowMs, uint32_t utcEpochSec);
     struct ButtonRoute {
         const char* callbackData;
@@ -122,22 +181,64 @@ private:
                           uint32_t utcEpochSec);
 
     SystemUiContext buildUiContext(uint32_t nowMs, uint32_t utcEpochSec) const;
-    void recordApiOutcome(const TelegramApiResult& res, uint32_t nowMs);
+    void recordApiOutcome(const TelegramApiResult& res, uint32_t nowMs, bool isChatTargetedCall = false);
     TelegramApiResult callSendOrEdit(int64_t chatId, int32_t messageId,
                                      const char* text, const InlineKeyboard* kb,
                                      uint32_t nowMs);
+
+    void ensureStateLoaded();
+    void saveStateToStorage();
+    bool isPendingWifiSuppressed() const;
+    void setAvailabilityState(GatewayAvailabilityState nextState, const char* detail = nullptr);
+    void openOnlineSession(uint32_t nowMs, uint32_t utcEpochSec);
+    void closeOnlineSessionIfActive(uint32_t nowMs, uint32_t utcEpochSec, const char* reason);
+    void processOnlineNotifications(uint32_t nowMs, uint32_t utcEpochSec);
+    bool registerAuthorizedAdminChat(int64_t userId, int64_t chatId);
+    void markChatNotifiedByStart(int64_t chatId, int32_t messageId);
+    static bool hasValidIpAddress(const char* ip);
+    static bool isPermanentSendFailure(const TelegramApiResult& res);
+    static bool isAmbiguousSendResult(const TelegramApiResult& res);
 
     ITelegramTransport& transport_;
     WifiManager& wifi_;
     GatewayLoraManager& lora_;
     const int64_t* adminIds_;
     size_t adminCount_;
+    IGatewayStorage* storage_ = nullptr;
 
+    bool stateLoaded_ = false;
     bool loraReady_ = false;
     bool cryptoReady_ = false;
     bool botVerified_ = false;
     TelegramBotIdentity identity_{};
     char lastApiError_[64] = {0};
+
+    GatewayAvailabilityState availabilityState_ = GatewayAvailabilityState::kWifiDisconnected;
+    OnlineNotifyState notifyState_ = OnlineNotifyState::kIdle;
+    uint32_t stabilityPeriodMs_ = 0;
+
+    bool sessionOnline_ = false;
+    bool bootSessionOpened_ = false;
+    uint32_t onlineSessionSeq_ = 0;
+    uint32_t lastNotifiedSessionSeq_ = 0;
+    bool currentSessionIsReconnect_ = false;
+    bool hasOutageToReport_ = false;
+    uint32_t offlineSinceMs_ = 0;
+    uint32_t offlineSinceUtcSec_ = 0;
+    uint32_t lastOutageDurationSec_ = 0;
+    char lastOutageReason_[48] = {0};
+
+    bool hasCandidateStableStart_ = false;
+    uint32_t candidateOnlineSinceMs_ = 0;
+    bool hasAttemptedInitialVerify_ = false;
+    uint32_t lastApiSuccessMs_ = 0;
+    uint32_t lastApiFailureMs_ = 0;
+    uint32_t lastKnownUtcSec_ = 0;
+    bool waitingStartLoggedForSession_ = false;
+    bool suppressPendingWifiTransition_ = false;
+
+    AdminChatEntry registeredAdmins_[kMaxRegisteredAdminChats]{};
+    size_t registeredAdminCount_ = 0;
 
     int64_t nextUpdateOffset_ = 0;
     uint32_t lastPollMs_ = 0;

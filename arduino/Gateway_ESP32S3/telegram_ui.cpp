@@ -137,6 +137,67 @@ void TelegramUi::renderMainMenu(const SystemUiContext& ctx, char* outText, size_
         ts);
 }
 
+void TelegramUi::renderOnlineNotificationMenu(const SystemUiContext& ctx,
+                                              bool isReconnect,
+                                              uint32_t outageDurationSec,
+                                              const char* outageReason,
+                                              char* outText,
+                                              size_t maxLen) {
+    if (!outText || maxLen == 0) {
+        return;
+    }
+    char menuBuf[512] = {0};
+    renderMainMenu(ctx, menuBuf, sizeof(menuBuf));
+
+    const char* reasonStr = (outageReason && outageReason[0] != '\0') ? outageReason : "UNKNOWN";
+    if (isReconnect) {
+        char outageLine[128] = {0};
+        if (outageDurationSec > 0U) {
+            snprintf(outageLine, sizeof(outageLine),
+                     "Outage Duration: %lus (Reason: %s)\n",
+                     static_cast<unsigned long>(outageDurationSec),
+                     reasonStr);
+        } else {
+            snprintf(outageLine, sizeof(outageLine),
+                     "Outage Recovered (Reason: %s)\n",
+                     reasonStr);
+        }
+        snprintf(outText, maxLen,
+            "\xF0\x9F\x9F\xA2 MSCB SMART POLE \xE2\x80\x94 GATEWAY RECONNECTED\n\n"
+            "Gateway: %s\n"
+            "Wi-Fi: CONNECTED\n"
+            "Telegram API: VERIFIED\n"
+            "IP Address: %s\n"
+            "Signal Strength: %ld dBm\n"
+            "Uptime: %lus\n"
+            "%s"
+            "Status: Gateway RECONNECTED and ready.\n\n"
+            "%s",
+            MSCB_GATEWAY_ID_STR,
+            ctx.wifi.ipAddress,
+            static_cast<long>(ctx.wifi.rssiDbm),
+            static_cast<unsigned long>(ctx.uptimeSec),
+            outageLine,
+            menuBuf);
+    } else {
+        snprintf(outText, maxLen,
+            "\xF0\x9F\x9F\xA2 MSCB SMART POLE \xE2\x80\x94 GATEWAY ONLINE\n\n"
+            "Gateway: %s\n"
+            "Wi-Fi: CONNECTED\n"
+            "Telegram API: VERIFIED\n"
+            "IP Address: %s\n"
+            "Signal Strength: %ld dBm\n"
+            "Uptime: %lus\n"
+            "Status: Gateway is ONLINE and ready.\n\n"
+            "%s",
+            MSCB_GATEWAY_ID_STR,
+            ctx.wifi.ipAddress,
+            static_cast<long>(ctx.wifi.rssiDbm),
+            static_cast<unsigned long>(ctx.uptimeSec),
+            menuBuf);
+    }
+}
+
 void TelegramUi::renderLightControlScreen(const SystemUiContext& ctx,
                                           const CompletedLoraResult* latestCmd,
                                           const char* inFlightStatus,

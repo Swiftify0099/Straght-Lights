@@ -12,6 +12,34 @@
 namespace mscb {
 namespace gateway {
 
+static constexpr size_t kMaxRegisteredAdminChats = 8U;
+
+struct RegisteredAdminChat {
+    int64_t userId = 0;
+    int64_t chatId = 0;
+    int32_t lastMenuMessageId = 0;
+};
+
+enum class OnlineNotifyDeliveryStatus : uint8_t {
+    kNone = 0,
+    kPending,
+    kDelivered,
+    kWaitingForAdminStart,
+    kFailed,
+    kUnknown
+};
+
+struct TelegramNotificationState {
+    uint32_t onlineSessionSeq = 0;
+    uint32_t lastNotifiedSessionSeq = 0;
+    OnlineNotifyDeliveryStatus lastDeliveryStatus = OnlineNotifyDeliveryStatus::kNone;
+    bool hasPendingOutage = false;
+    uint32_t offlineSinceUtcSec = 0;
+    char outageReason[48] = {0};
+    uint8_t adminCount = 0;
+    RegisteredAdminChat admins[kMaxRegisteredAdminChats]{};
+};
+
 struct WifiCredentials {
     char ssid[33] = {0};     // Max IEEE 802.11 SSID = 32 bytes + NUL
     char password[65] = {0}; // Max WPA2 passphrase = 64 bytes + NUL
@@ -42,6 +70,10 @@ public:
 
     // Setup portal PIN hash/value (optional override)
     virtual bool loadSetupPin(char* outPin, size_t maxLen) = 0;
+
+    // Registered private admin chats & online notification session state
+    virtual bool loadTelegramState(TelegramNotificationState& outState) = 0;
+    virtual bool saveTelegramState(const TelegramNotificationState& state) = 0;
 };
 
 } // namespace gateway
@@ -65,6 +97,8 @@ public:
     bool savePendingWifi(const WifiCredentials& creds) override;
     bool clearPendingWifi() override;
     bool loadSetupPin(char* outPin, size_t maxLen) override;
+    bool loadTelegramState(TelegramNotificationState& outState) override;
+    bool saveTelegramState(const TelegramNotificationState& state) override;
 
 private:
     Preferences prefs_;
