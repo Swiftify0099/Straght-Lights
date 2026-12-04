@@ -52,7 +52,8 @@ mscb::gateway::TelegramBot gBot(
     gWifi,
     gLora,
     MSCB_TELEGRAM_ADMIN_IDS,
-    MSCB_TELEGRAM_ADMIN_COUNT);
+    MSCB_TELEGRAM_ADMIN_COUNT,
+    &gStorage);
 
 bool gLoraReady = false;
 bool gCryptoReady = false;
@@ -113,6 +114,7 @@ void appSetup() {
     }
 
     gBot.setHardwareReadyFlags(gLoraReady, gCryptoReady);
+    gBot.begin();
     gWifi.begin(millis(),
                 MSCB_DEFAULT_WIFI_SSID,
                 MSCB_DEFAULT_WIFI_PASS,
@@ -151,8 +153,8 @@ void appLoop() {
     // 3. Non-blocking Telegram API verification and polling
     gBot.update(nowMs, utcSec, timeValid);
 
-    // 4. Heartbeat LED (faster when Wi-Fi & Telegram online, slow when offline)
-    const uint32_t blinkPeriod = (gWifi.isConnected() && gBot.isBotVerified()) ? 1000UL : 250UL;
+    // 4. Heartbeat LED (slow when Wi-Fi & Telegram online, fast when offline/verifying)
+    const uint32_t blinkPeriod = (gWifi.isConnected() && gBot.isOnline()) ? 1000UL : 250UL;
     if (static_cast<uint32_t>(nowMs - gLastLedMs) >= blinkPeriod) {
         gLastLedMs = nowMs;
         gLedState = !gLedState;

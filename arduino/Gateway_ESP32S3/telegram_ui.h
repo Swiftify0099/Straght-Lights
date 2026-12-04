@@ -61,6 +61,12 @@ public:
     static InlineKeyboard statusScreenKeyboard();
 
     static void renderMainMenu(const SystemUiContext& ctx, char* outText, size_t maxLen);
+    static void renderOnlineNotificationMenu(const SystemUiContext& ctx,
+                                             bool isReconnect,
+                                             uint32_t outageDurationSec,
+                                             const char* outageReason,
+                                             char* outText,
+                                             size_t maxLen);
     static void renderLightControlScreen(const SystemUiContext& ctx,
                                          const CompletedLoraResult* latestCmd,
                                          const char* inFlightStatus,

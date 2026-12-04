@@ -95,6 +95,9 @@ static_assert(MSCB_LORA_TX_POWER_DBM >= 2 && MSCB_LORA_TX_POWER_DBM <= 17,
 #ifndef MSCB_TG_MAX_RETRIES
   #define MSCB_TG_MAX_RETRIES             3U
 #endif
+#ifndef MSCB_GW_ONLINE_STABILITY_MS
+  #define MSCB_GW_ONLINE_STABILITY_MS     2000UL
+#endif
 
 // Production relay safety lock: NEVER silently remove or weaken!
 // Only an explicit bench LVDC profile (`MSCB_BENCH_RELAY_UNLOCK == 1`) may unlock.

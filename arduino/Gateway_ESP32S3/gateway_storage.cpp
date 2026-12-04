@@ -120,6 +120,87 @@ bool NvsGatewayStorage::loadSetupPin(char* outPin, size_t maxLen) {
     return true;
 }
 
+namespace {
+static constexpr uint32_t kTgStateMagic = 0x4D544731UL;
+static constexpr uint16_t kTgStateVersion = 1U;
+
+struct PersistedTgStateV1 {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t onlineSessionSeq;
+    uint32_t lastNotifiedSessionSeq;
+    uint8_t lastDeliveryStatus;
+    uint8_t hasPendingOutage;
+    uint8_t adminCount;
+    uint8_t pad;
+    uint32_t offlineSinceUtcSec;
+    char outageReason[48];
+    int64_t userIds[kMaxRegisteredAdminChats];
+    int64_t chatIds[kMaxRegisteredAdminChats];
+    int32_t lastMenuMsgIds[kMaxRegisteredAdminChats];
+};
+} // namespace
+
+bool NvsGatewayStorage::loadTelegramState(TelegramNotificationState& outState) {
+    outState = TelegramNotificationState{};
+    const size_t len = prefs_.getBytesLength("tg_state");
+    if (len != sizeof(PersistedTgStateV1)) {
+        return false;
+    }
+    PersistedTgStateV1 rec{};
+    if (prefs_.getBytes("tg_state", &rec, sizeof(rec)) != sizeof(rec)) {
+        return false;
+    }
+    if (rec.magic != kTgStateMagic || rec.version != kTgStateVersion) {
+        return false;
+    }
+    outState.onlineSessionSeq = rec.onlineSessionSeq;
+    outState.lastNotifiedSessionSeq = rec.lastNotifiedSessionSeq;
+    outState.lastDeliveryStatus = (rec.lastDeliveryStatus <= static_cast<uint8_t>(OnlineNotifyDeliveryStatus::kUnknown))
+        ? static_cast<OnlineNotifyDeliveryStatus>(rec.lastDeliveryStatus)
+        : OnlineNotifyDeliveryStatus::kNone;
+    outState.hasPendingOutage = (rec.hasPendingOutage != 0U);
+    outState.offlineSinceUtcSec = rec.offlineSinceUtcSec;
+    memcpy(outState.outageReason, rec.outageReason, sizeof(outState.outageReason));
+    outState.outageReason[sizeof(outState.outageReason) - 1] = '\0';
+
+    const uint8_t count = (rec.adminCount <= kMaxRegisteredAdminChats)
+        ? rec.adminCount
+        : static_cast<uint8_t>(kMaxRegisteredAdminChats);
+    outState.adminCount = count;
+    for (uint8_t i = 0; i < count; ++i) {
+        outState.admins[i].userId = rec.userIds[i];
+        outState.admins[i].chatId = rec.chatIds[i];
+        outState.admins[i].lastMenuMessageId = rec.lastMenuMsgIds[i];
+    }
+    return true;
+}
+
+bool NvsGatewayStorage::saveTelegramState(const TelegramNotificationState& state) {
+    PersistedTgStateV1 rec{};
+    rec.magic = kTgStateMagic;
+    rec.version = kTgStateVersion;
+    rec.onlineSessionSeq = state.onlineSessionSeq;
+    rec.lastNotifiedSessionSeq = state.lastNotifiedSessionSeq;
+    rec.lastDeliveryStatus = static_cast<uint8_t>(state.lastDeliveryStatus);
+    rec.hasPendingOutage = state.hasPendingOutage ? 1U : 0U;
+    rec.offlineSinceUtcSec = state.offlineSinceUtcSec;
+    memcpy(rec.outageReason, state.outageReason, sizeof(rec.outageReason));
+    rec.outageReason[sizeof(rec.outageReason) - 1] = '\0';
+
+    const uint8_t count = (state.adminCount <= kMaxRegisteredAdminChats)
+        ? state.adminCount
+        : static_cast<uint8_t>(kMaxRegisteredAdminChats);
+    rec.adminCount = count;
+    for (uint8_t i = 0; i < count; ++i) {
+        rec.userIds[i] = state.admins[i].userId;
+        rec.chatIds[i] = state.admins[i].chatId;
+        rec.lastMenuMsgIds[i] = state.admins[i].lastMenuMessageId;
+    }
+    return prefs_.putBytes("tg_state", &rec, sizeof(rec)) == sizeof(rec);
+}
+
 } // namespace gateway
 } // namespace mscb
 #endif

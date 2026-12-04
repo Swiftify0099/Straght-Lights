@@ -9,6 +9,34 @@
 namespace mscb {
 namespace gateway {
 
+namespace {
+DiagnosticsSink gDiagSink = nullptr;
+void* gDiagSinkCtx = nullptr;
+} // namespace
+
+void setDiagnosticsSink(DiagnosticsSink sink, void* ctx) {
+    gDiagSink = sink;
+    gDiagSinkCtx = ctx;
+}
+
+void logGatewayEvent(const char* tag, const char* event, const char* detail) {
+    if (!tag || !event) {
+        return;
+    }
+    if (gDiagSink) {
+        gDiagSink(tag, event, detail, gDiagSinkCtx);
+    }
+#if defined(ARDUINO)
+    if (detail && detail[0] != '\0') {
+        Serial.printf("[%s] %s (%s)\n", tag, event, detail);
+    } else {
+        Serial.printf("[%s] %s\n", tag, event);
+    }
+#else
+    (void)detail;
+#endif
+}
+
 void logGatewayBootBanner(uint16_t gatewayNodeId, uint32_t bootEpoch, bool psramReady) {
 #if defined(ARDUINO)
     Serial.printf("[GW] MSCB Smart Pole Gateway Phase 1 (%s)\n", MSCB_PHASE1_VERSION_STR);

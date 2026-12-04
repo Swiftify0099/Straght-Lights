@@ -55,6 +55,9 @@ WifiHalStatus Esp32WifiHal::pollStatus() {
     wl_status_t st = WiFi.status();
     gLastStaStatus = st;
     if (st == WL_CONNECTED) {
+        if (WiFi.localIP() == IPAddress(0, 0, 0, 0)) {
+            return WifiHalStatus::kConnecting;
+        }
         return WifiHalStatus::kConnected;
     }
     if (st == WL_NO_SSID_AVAIL) {
@@ -90,7 +93,11 @@ bool Esp32WifiHal::getIpAddress(char* outIp, size_t maxLen) const {
     if (WiFi.status() != WL_CONNECTED) {
         return false;
     }
-    String ip = WiFi.localIP().toString();
+    IPAddress localIp = WiFi.localIP();
+    if (localIp == IPAddress(0, 0, 0, 0)) {
+        return false;
+    }
+    String ip = localIp.toString();
     if (ip.length() >= maxLen) {
         return false;
     }
